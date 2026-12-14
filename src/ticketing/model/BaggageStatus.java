@@ -1,6 +1,6 @@
 package ticketing.model;
 
-/** CHECKED_IN (produced at check-in) -> LOADED (consumed by the loader thread) or CANCELLED. */
+/** CHECKED_IN -> LOADED (loader thread) -> ARRIVED (claimed at destination) or LOST. CANCELLED if the booking is cancelled. */
 public enum BaggageStatus {
-    CHECKED_IN, LOADED, CANCELLED
+    CHECKED_IN, LOADED, ARRIVED, LOST, CANCELLED
 }
