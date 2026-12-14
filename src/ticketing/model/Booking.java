@@ -10,17 +10,25 @@ public class Booking implements Identifiable {
     private TravelClass travelClass;
     private double fare;
     private double baggageFee;
+    private double seatFee;
+    private double tax;
+    private double discount;
     private BookingStatus status;
     private LocalDateTime bookedAt;
 
-    public Booking(int passengerId, int tripId, int seatNo, TravelClass travelClass,
-                   double fare, double baggageFee) {
-        this(0, passengerId, tripId, seatNo, travelClass, fare, baggageFee,
-                BookingStatus.CONFIRMED, LocalDateTime.now());
+    public Booking(int passengerId, int tripId, int seatNo, TravelClass travelClass, PriceBreakup price) {
+        this(0, passengerId, tripId, seatNo, travelClass, price, BookingStatus.CONFIRMED, LocalDateTime.now());
+    }
+
+    public Booking(int id, int passengerId, int tripId, int seatNo, TravelClass travelClass, PriceBreakup price,
+                   BookingStatus status, LocalDateTime bookedAt) {
+        this(id, passengerId, tripId, seatNo, travelClass, price.getNetFare(), price.getBaggageFee(),
+                price.getSeatFee(), price.getTax(), price.getDiscount(), status, bookedAt);
     }
 
     public Booking(int id, int passengerId, int tripId, int seatNo, TravelClass travelClass,
-                   double fare, double baggageFee, BookingStatus status, LocalDateTime bookedAt) {
+                   double fare, double baggageFee, double seatFee, double tax, double discount,
+                   BookingStatus status, LocalDateTime bookedAt) {
         this.id = id;
         this.passengerId = passengerId;
         this.tripId = tripId;
@@ -28,6 +36,9 @@ public class Booking implements Identifiable {
         this.travelClass = travelClass;
         this.fare = fare;
         this.baggageFee = baggageFee;
+        this.seatFee = seatFee;
+        this.tax = tax;
+        this.discount = discount;
         this.status = status;
         this.bookedAt = bookedAt;
     }
@@ -66,6 +77,23 @@ public class Booking implements Identifiable {
         return baggageFee;
     }
 
+    /** Extra baggage bought after the booking (prepaid bag). */
+    public void addBaggageFee(double extra) {
+        this.baggageFee += extra;
+    }
+
+    public double getSeatFee() {
+        return seatFee;
+    }
+
+    public double getTax() {
+        return tax;
+    }
+
+    public double getDiscount() {
+        return discount;
+    }
+
     public BookingStatus getStatus() {
         return status;
     }
@@ -82,8 +110,9 @@ public class Booking implements Identifiable {
         return fare + baggageFee;
     }
 
-    public boolean isConfirmed() {
-        return status == BookingStatus.CONFIRMED;
+    /** Holds a seat: CONFIRMED or CHECKED_IN. */
+    public boolean isActive() {
+        return status == BookingStatus.CONFIRMED || status == BookingStatus.CHECKED_IN;
     }
 
     @Override
