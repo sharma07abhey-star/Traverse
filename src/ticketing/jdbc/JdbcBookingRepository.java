@@ -12,10 +12,12 @@ import java.util.Optional;
 
 import ticketing.exception.PersistenceException;
 import ticketing.exception.SeatUnavailableException;
+import ticketing.exception.ValidationException;
 import ticketing.model.Baggage;
 import ticketing.model.BaggageStatus;
 import ticketing.model.Booking;
 import ticketing.model.BookingStatus;
+import ticketing.model.SpecialItem;
 import ticketing.model.TravelClass;
 import ticketing.repository.BookingRepository;
 import ticketing.util.TagGenerator;
@@ -26,8 +28,9 @@ import ticketing.util.TagGenerator;
  */
 public class JdbcBookingRepository implements BookingRepository {
     private static final String BOOKING_COLUMNS =
-            "id, passenger_id, trip_id, seat_no, travel_class, fare, baggage_fee, status, booked_at";
-    private static final String BAGGAGE_COLUMNS = "id, booking_id, tag_no, weight_kg, fee, status";
+            "id, passenger_id, trip_id, seat_no, travel_class, fare, baggage_fee, seat_fee, tax, discount,"
+                    + " status, checked_in, booked_at";
+    private static final String BAGGAGE_COLUMNS = "id, booking_id, tag_no, weight_kg, fee, status, prepaid, special_item";
 
     private final DbConnection db;
 
@@ -69,7 +72,7 @@ public class JdbcBookingRepository implements BookingRepository {
 
     @Override
     public boolean cancelBooking(int bookingId) {
-        String cancelBooking = "UPDATE booking SET status = 'CANCELLED' WHERE id = ? AND status = 'CONFIRMED'";
+        String cancelBooking = "UPDATE booking SET status = 'CANCELLED' WHERE id = ? AND status = 'CONFIRMED' AND checked_in = 0";
         String cancelBags = "UPDATE baggage SET status = 'CANCELLED' WHERE booking_id = ?";
         synchronized (DbConnection.WRITE_LOCK) {
             try (Connection c = db.open()) {
@@ -97,7 +100,7 @@ public class JdbcBookingRepository implements BookingRepository {
 
     private void insertBooking(Connection c, Booking b) throws SQLException {
         String sql = "INSERT INTO booking(passenger_id, trip_id, seat_no, travel_class, fare, baggage_fee,"
-                + " status, booked_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)";
+                + " seat_fee, tax, discount, status, booked_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)";
         try (PreparedStatement ps = c.prepareStatement(sql, Statement.RETURN_GENERATED_KEYS)) {
             ps.setInt(1, b.getPassengerId());
             ps.setInt(2, b.getTripId());
@@ -105,8 +108,11 @@ public class JdbcBookingRepository implements BookingRepository {
             ps.setString(4, b.getTravelClass().name());
             ps.setDouble(5, b.getFare());
             ps.setDouble(6, b.getBaggageFee());
-            ps.setString(7, b.getStatus().name());
-            ps.setTimestamp(8, Timestamp.valueOf(b.getBookedAt()));
+            ps.setDouble(7, b.getSeatFee());
+            ps.setDouble(8, b.getTax());
+            ps.setDouble(9, b.getDiscount());
+            ps.setString(10, dbStatus(b));
+            ps.setTimestamp(11, Timestamp.valueOf(b.getBookedAt()));
             ps.executeUpdate();
             try (ResultSet keys = ps.getGeneratedKeys()) {
                 if (keys.next()) {
@@ -117,13 +123,16 @@ public class JdbcBookingRepository implements BookingRepository {
     }
 
     private void insertBaggage(Connection c, Baggage g) throws SQLException {
-        String sql = "INSERT INTO baggage(booking_id, tag_no, weight_kg, fee, status) VALUES (?, ?, ?, ?, ?)";
+        String sql = "INSERT INTO baggage(booking_id, tag_no, weight_kg, fee, status, prepaid, special_item)"
+                + " VALUES (?, ?, ?, ?, ?, ?, ?)";
         try (PreparedStatement ps = c.prepareStatement(sql, Statement.RETURN_GENERATED_KEYS)) {
             ps.setInt(1, g.getBookingId());
             ps.setString(2, g.getTagNo());
             ps.setDouble(3, g.getWeightKg());
             ps.setDouble(4, g.getFee());
             ps.setString(5, g.getStatus().name());
+            ps.setBoolean(6, g.isPrepaid());
+            ps.setString(7, g.getSpecialItem().name());
             ps.executeUpdate();
             try (ResultSet keys = ps.getGeneratedKeys()) {
                 if (keys.next()) {
@@ -172,13 +181,14 @@ public class JdbcBookingRepository implements BookingRepository {
 
     @Override
     public boolean update(Booking b) {
-        String sql = "UPDATE booking SET fare = ?, baggage_fee = ?, status = ? WHERE id = ?";
+        String sql = "UPDATE booking SET fare = ?, baggage_fee = ?, status = ?, checked_in = ? WHERE id = ?";
         synchronized (DbConnection.WRITE_LOCK) {
             try (Connection c = db.open(); PreparedStatement ps = c.prepareStatement(sql)) {
                 ps.setDouble(1, b.getFare());
                 ps.setDouble(2, b.getBaggageFee());
-                ps.setString(3, b.getStatus().name());
-                ps.setInt(4, b.getId());
+                ps.setString(3, dbStatus(b));
+                ps.setBoolean(4, b.getStatus() == BookingStatus.CHECKED_IN);
+                ps.setInt(5, b.getId());
                 return ps.executeUpdate() > 0;
             } catch (SQLException e) {
                 throw new PersistenceException("Could not update booking: " + e.getMessage(), e);
@@ -254,19 +264,148 @@ public class JdbcBookingRepository implements BookingRepository {
         }
     }
 
+    // ---------------------------------------------------------------- check-in, baggage lifecycle, modification
+
+    /**
+     * The table keeps status CONFIRMED for a checked-in booking and sets checked_in = 1, so the UNIQUE
+     * (trip, seat, active_key) index keeps protecting the seat without changing the generated column.
+     */
+    private static String dbStatus(Booking b) {
+        return b.getStatus() == BookingStatus.CHECKED_IN ? "CONFIRMED" : b.getStatus().name();
+    }
+
+    @Override
+    public boolean markCheckedIn(int bookingId) {
+        return executeWrite("UPDATE booking SET checked_in = 1 WHERE id = ? AND status = 'CONFIRMED' AND checked_in = 0",
+                bookingId);
+    }
+
+    @Override
+    public boolean updateBaggageStatus(int baggageId, BaggageStatus from, BaggageStatus to) {
+        return executeWrite("UPDATE baggage SET status = ? WHERE id = ? AND status = ?",
+                to.name(), baggageId, from.name());
+    }
+
+    @Override
+    public Baggage addBaggage(int bookingId, Baggage bag) {
+        String raiseFee = "UPDATE booking SET baggage_fee = baggage_fee + ? WHERE id = ? AND status = 'CONFIRMED'";
+        String raisePayment = "UPDATE payment SET amount = amount + ? WHERE booking_id = ? AND status = 'PAID'";
+        String count = "SELECT COUNT(*) FROM baggage WHERE booking_id = ?";
+        synchronized (DbConnection.WRITE_LOCK) {
+            try (Connection c = db.open()) {
+                c.setAutoCommit(false);
+                try (PreparedStatement p1 = c.prepareStatement(raiseFee);
+                     PreparedStatement p2 = c.prepareStatement(raisePayment);
+                     PreparedStatement p3 = c.prepareStatement(count)) {
+                    p1.setDouble(1, bag.getFee());
+                    p1.setInt(2, bookingId);
+                    if (p1.executeUpdate() == 0) {
+                        throw new ValidationException("Booking " + bookingId + " is not active");
+                    }
+                    p2.setDouble(1, bag.getFee());
+                    p2.setInt(2, bookingId);
+                    p2.executeUpdate();                       // 0 rows when the booking is still unpaid: fine
+                    p3.setInt(1, bookingId);
+                    try (ResultSet rs = p3.executeQuery()) {
+                        rs.next();
+                        bag.setTagNo(TagGenerator.tag(bookingId, rs.getInt(1) + 1));
+                    }
+                    bag.setBookingId(bookingId);
+                    insertBaggage(c, bag);
+                    c.commit();
+                    return bag;
+                } catch (SQLException | RuntimeException e) {
+                    c.rollback();
+                    if (e instanceof ValidationException) {
+                        throw (ValidationException) e;
+                    }
+                    throw new PersistenceException("Extra bag rolled back: " + e.getMessage(), e);
+                }
+            } catch (SQLException e) {
+                throw new PersistenceException("Database error: " + e.getMessage(), e);
+            }
+        }
+    }
+
+    @Override
+    public Booking modifyBooking(Booking changed, List<Baggage> bagsWithNewFees, double paymentDelta) {
+        String updateBooking = "UPDATE booking SET trip_id = ?, seat_no = ?, travel_class = ?, fare = ?, baggage_fee = ?,"
+                + " seat_fee = ?, tax = ?, discount = ? WHERE id = ? AND status = 'CONFIRMED' AND checked_in = 0";
+        String updateBag = "UPDATE baggage SET fee = ? WHERE id = ?";
+        String updatePayment = "UPDATE payment SET amount = amount + ? WHERE booking_id = ? AND status = 'PAID'";
+        synchronized (DbConnection.WRITE_LOCK) {
+            try (Connection c = db.open()) {
+                c.setAutoCommit(false);
+                try (PreparedStatement pb = c.prepareStatement(updateBooking);
+                     PreparedStatement pg = c.prepareStatement(updateBag);
+                     PreparedStatement pp = c.prepareStatement(updatePayment)) {
+                    pb.setInt(1, changed.getTripId());
+                    pb.setInt(2, changed.getSeatNo());
+                    pb.setString(3, changed.getTravelClass().name());
+                    pb.setDouble(4, changed.getFare());
+                    pb.setDouble(5, changed.getBaggageFee());
+                    pb.setDouble(6, changed.getSeatFee());
+                    pb.setDouble(7, changed.getTax());
+                    pb.setDouble(8, changed.getDiscount());
+                    pb.setInt(9, changed.getId());
+                    if (pb.executeUpdate() == 0) {
+                        throw new ValidationException("Booking " + changed.getId() + " can no longer be modified");
+                    }
+                    for (Baggage g : bagsWithNewFees) {
+                        pg.setDouble(1, g.getFee());
+                        pg.setInt(2, g.getId());
+                        pg.executeUpdate();
+                    }
+                    pp.setDouble(1, paymentDelta);
+                    pp.setInt(2, changed.getId());
+                    pp.executeUpdate();
+                    c.commit();
+                    return changed;
+                } catch (SQLException | RuntimeException e) {
+                    c.rollback();                              // booking, bags and payment all stay as they were
+                    if (e instanceof ValidationException) {
+                        throw (ValidationException) e;
+                    }
+                    if (e instanceof SQLException && (((SQLException) e).getErrorCode() == 1062
+                            || "23000".equals(((SQLException) e).getSQLState()))) {
+                        throw new SeatUnavailableException("Seat " + changed.getSeatNo() + " is already booked");
+                    }
+                    throw new PersistenceException("Modification rolled back: " + e.getMessage(), e);
+                }
+            } catch (SQLException e) {
+                throw new PersistenceException("Database error: " + e.getMessage(), e);
+            }
+        }
+    }
+
+    private boolean executeWrite(String sql, Object... params) {
+        synchronized (DbConnection.WRITE_LOCK) {
+            try (Connection c = db.open(); PreparedStatement ps = c.prepareStatement(sql)) {
+                for (int i = 0; i < params.length; i++) {
+                    ps.setObject(i + 1, params[i]);
+                }
+                return ps.executeUpdate() > 0;
+            } catch (SQLException e) {
+                throw new PersistenceException("Database write failed: " + e.getMessage(), e);
+            }
+        }
+    }
+
     // ---------------------------------------------------------------- ResultSet -> object mapping
 
     private Booking mapBooking(ResultSet rs) throws SQLException {
         return new Booking(rs.getInt("id"), rs.getInt("passenger_id"), rs.getInt("trip_id"),
                 rs.getInt("seat_no"), TravelClass.valueOf(rs.getString("travel_class")),
                 rs.getDouble("fare"), rs.getDouble("baggage_fee"),
-                BookingStatus.valueOf(rs.getString("status")),
+                rs.getDouble("seat_fee"), rs.getDouble("tax"), rs.getDouble("discount"),
+                rs.getBoolean("checked_in") ? BookingStatus.CHECKED_IN : BookingStatus.valueOf(rs.getString("status")),
                 rs.getTimestamp("booked_at").toLocalDateTime());
     }
 
     private Baggage mapBaggage(ResultSet rs) throws SQLException {
         return new Baggage(rs.getInt("id"), rs.getInt("booking_id"), rs.getString("tag_no"),
                 rs.getDouble("weight_kg"), rs.getDouble("fee"),
-                BaggageStatus.valueOf(rs.getString("status")));
+                BaggageStatus.valueOf(rs.getString("status")), rs.getBoolean("prepaid"),
+                SpecialItem.valueOf(rs.getString("special_item")));
     }
 }
